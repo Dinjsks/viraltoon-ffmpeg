@@ -1,7 +1,7 @@
-
 const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const { spawn, execFile } = require("child_process");
@@ -11,48 +11,59 @@ const app = express();
 const PORT = process.env.PORT || 10000;
 const API_KEY = process.env.RENDER_API_KEY;
 
-const ROOT = "/tmp/viraltoon";
-const INPUT = path.join(ROOT, "input");
-const OUTPUT = path.join(ROOT, "output");
+const execFileAsync = promisify(execFile);
 
-fs.mkdirSync(INPUT, { recursive: true });
-fs.mkdirSync(OUTPUT, { recursive: true });
+const OUTPUT_DIR = path.join(os.tmpdir(), "viraltoon-output");
+fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 
 const upload = multer({
-  dest: INPUT,
+  dest: os.tmpdir(),
   limits: {
     fileSize: 20 * 1024 * 1024,
     files: 31
   },
   fileFilter: (req, file, cb) => {
-    const allowedImages = [
+    const imageTypes = [
       "image/jpeg",
       "image/png",
       "image/webp"
     ];
 
+    const audioTypes = [
+      "audio/mpeg",
+      "audio/wav",
+      "audio/x-wav",
+      "audio/mp4",
+      "audio/aac"
+    ];
+
     if (
       file.fieldname === "images" &&
-      allowedImages.includes(file.mimetype)
+      imageTypes.includes(file.mimetype)
     ) return cb(null, true);
 
     if (
       file.fieldname === "audio" &&
-      ["audio/mpeg", "audio/wav", "audio/mp4", "audio/x-wav"].includes(file.mimetype)
+      audioTypes.includes(file.mimetype)
     ) return cb(null, true);
 
     cb(new Error("Formato de arquivo não permitido."));
   }
 });
 
-const execFileAsync = promisify(execFile);
-
 function authenticate(req, res, next) {
-  if (!API_KEY || req.headers["x-api-key"] !== API_KEY) {
-    return res.status(401).json({
-      error: "Chave de API inválida ou não configurada."
+  if (!API_KEY) {
+    return res.status(503).json({
+      error: "RENDER_API_KEY não configurada."
     });
   }
+
+  if (req.headers["x-api-key"] !== API_KEY) {
+    return res.status(401).json({
+      error: "Chave de API inválida."
+    });
+  }
+
   next();
 }
 
@@ -68,8 +79,11 @@ function runFFmpeg(args) {
     process.on("error", reject);
 
     process.on("close", code => {
-      if (code === 0) resolve();
-      else reject(new Error(errorOutput.slice(-3000)));
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(errorOutput.slice(-3000)));
+      }
     });
   });
 }
@@ -81,11 +95,26 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/health", (req, res) => {
-  res.json({
-    status: "healthy",
-    ffmpeg: "available"
-  });
+app.get("/health", async (req, res) => {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffmpeg",
+      ["-version"],
+      { timeout: 10000 }
+    );
+
+    res.json({
+      status: "healthy",
+      ffmpeg: "available",
+      version: stdout.split("\n")[0]
+    });
+  } catch (error) {
+    res.status(503).json({
+      status: "unhealthy",
+      ffmpeg: "unavailable",
+      error: error.message
+    });
+  }
 });
 
 app.post(
@@ -96,53 +125,65 @@ app.post(
     { name: "audio", maxCount: 1 }
   ]),
   async (req, res) => {
-    const files = [
-      ...(req.files?.images || []),
-      ...(req.files?.audio || [])
+    const images = req.files?.images || [];
+    const audio = req.files?.audio?.[0];
+
+    const uploadedFiles = [
+      ...images,
+      ...(audio ? [audio] : [])
     ];
 
-    try {
-      const images = req.files?.images || [];
-      const audio = req.files?.audio?.[0];
+    let workDir;
 
+    try {
       if (images.length < 1 || !audio) {
         return res.status(400).json({
-          error: "Envie pelo menos uma imagem e um arquivo de áudio."
+          error: "Envie pelo menos uma imagem e um áudio."
         });
       }
 
-      const id = crypto.randomUUID();
-      const outputFile = path.join(OUTPUT, `${id}.mp4`);
-      const listFile = path.join(INPUT, `${id}.txt`);
+      workDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "viraltoon-job-")
+      );
+
+      const videoId = crypto.randomUUID();
+      const outputFile = path.join(
+        OUTPUT_DIR,
+        `${videoId}.mp4`
+      );
+
+      const listFile = path.join(workDir, "scenes.txt");
 
       const { stdout } = await execFileAsync("ffprobe", [
         "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         audio.path
-      ]);
+      ], { timeout: 15000 });
 
-      const audioDuration = Number(stdout.trim());
+      const duration = Number(stdout.trim());
 
-      if (!Number.isFinite(audioDuration) || audioDuration <= 0) {
-        throw new Error("Não foi possível identificar a duração do áudio.");
+      if (!Number.isFinite(duration) || duration <= 0) {
+        throw new Error("Duração do áudio inválida.");
       }
 
-      const sceneDuration = audioDuration / images.length;
+      const sceneDuration = duration / images.length;
 
-      const escapePath = p =>
-        path.resolve(p).replace(/'/g, "'\\''");
-
-      let concat = "";
+      let concatList = "";
 
       for (const image of images) {
-        concat += `file '${escapePath(image.path)}'\n`;
-        concat += `duration ${sceneDuration}\n`;
+        const imagePath = image.path.replace(/'/g, "'\\''");
+
+        concatList += `file '${imagePath}'\n`;
+        concatList += `duration ${sceneDuration}\n`;
       }
 
-      concat += `file '${escapePath(images[images.length - 1].path)}'\n`;
+      const lastImage = images[images.length - 1].path
+        .replace(/'/g, "'\\''");
 
-      fs.writeFileSync(listFile, concat);
+      concatList += `file '${lastImage}'\n`;
+
+      fs.writeFileSync(listFile, concatList);
 
       await runFFmpeg([
         "-y",
@@ -158,47 +199,74 @@ app.post(
         "-preset", "ultrafast",
         "-c:a", "aac",
         "-b:a", "128k",
-        "-shortest",
+        "-t", String(duration),
         "-movflags", "+faststart",
         outputFile
       ]);
 
+      const stats = fs.statSync(outputFile);
+
       res.json({
         status: "completed",
-        video_id: id,
-        download_url: `/download/${id}`
+        video_id: videoId,
+        file_size: stats.size,
+        download_url: `/download/${videoId}`
       });
 
     } catch (error) {
-      console.error(error);
+      console.error("Render error:", error);
+
       res.status(500).json({
         error: "Falha na renderização.",
         details: error.message
       });
+
     } finally {
-      files.forEach(file => {
+      for (const file of uploadedFiles) {
         fs.unlink(file.path, () => {});
-      });
+      }
+
+      if (workDir) {
+        fs.rm(workDir, {
+          recursive: true,
+          force: true
+        }, () => {});
+      }
     }
   }
 );
 
 app.get("/download/:id", authenticate, (req, res) => {
-  if (!/^[a-f0-9-]{36}$/i.test(req.params.id)) {
-    return res.status(400).json({ error: "ID inválido." });
+  const id = req.params.id;
+
+  if (!/^[a-f0-9-]{36}$/i.test(id)) {
+    return res.status(400).json({
+      error: "ID inválido."
+    });
   }
 
-  const file = path.join(OUTPUT, `${req.params.id}.mp4`);
+  const file = path.join(OUTPUT_DIR, `${id}.mp4`);
 
   if (!fs.existsSync(file)) {
     return res.status(404).json({
-      error: "Vídeo não encontrado ou armazenamento temporário expirado."
+      error: "Vídeo não encontrado."
     });
   }
 
   res.download(file, "viraltoon-video.mp4");
 });
 
+app.use((error, req, res, next) => {
+  console.error(error);
+
+  if (res.headersSent) return next(error);
+
+  res.status(error instanceof multer.MulterError ? 400 : 500)
+    .json({
+      error: error.message || "Erro interno do servidor."
+    });
+});
+
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`VIRALTOON FFmpeg server running on port ${PORT}`);
+  console.log(`VIRALTOON AI FFmpeg running on port ${PORT}`);
 });
