@@ -1,4 +1,6 @@
+
 const express = require("express");
+const cors = require("cors");
 const multer = require("multer");
 const fs = require("fs");
 const os = require("os");
@@ -10,12 +12,25 @@ const { promisify } = require("util");
 const app = express();
 const PORT = process.env.PORT || 10000;
 const API_KEY = process.env.RENDER_API_KEY;
-
 const execFileAsync = promisify(execFile);
 
 const OUTPUT_DIR = path.join(os.tmpdir(), "viraltoon-output");
+
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 
+// CORS
+app.use(cors({
+  origin: [
+    "https://hoppscotch.io",
+    "https://www.hoppscotch.io"
+  ],
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "x-api-key"]
+}));
+
+app.options("*", cors());
+
+// Upload configuration
 const upload = multer({
   dest: os.tmpdir(),
   limits: {
@@ -51,6 +66,7 @@ const upload = multer({
   }
 });
 
+// Authentication
 function authenticate(req, res, next) {
   if (!API_KEY) {
     return res.status(503).json({
@@ -67,6 +83,7 @@ function authenticate(req, res, next) {
   next();
 }
 
+// FFmpeg execution
 function runFFmpeg(args) {
   return new Promise((resolve, reject) => {
     const process = spawn("ffmpeg", args);
@@ -88,6 +105,7 @@ function runFFmpeg(args) {
   });
 }
 
+// Home
 app.get("/", (req, res) => {
   res.json({
     name: "VIRALTOON AI FFmpeg Server",
@@ -95,6 +113,7 @@ app.get("/", (req, res) => {
   });
 });
 
+// Real FFmpeg health check
 app.get("/health", async (req, res) => {
   try {
     const { stdout } = await execFileAsync(
@@ -117,6 +136,7 @@ app.get("/health", async (req, res) => {
   }
 });
 
+// Video rendering
 app.post(
   "/render",
   authenticate,
@@ -134,6 +154,7 @@ app.post(
     ];
 
     let workDir;
+    let outputFile;
 
     try {
       if (images.length < 1 || !audio) {
@@ -147,12 +168,11 @@ app.post(
       );
 
       const videoId = crypto.randomUUID();
-      const outputFile = path.join(
+
+      outputFile = path.join(
         OUTPUT_DIR,
         `${videoId}.mp4`
       );
-
-      const listFile = path.join(workDir, "scenes.txt");
 
       const { stdout } = await execFileAsync("ffprobe", [
         "-v", "error",
@@ -168,20 +188,16 @@ app.post(
       }
 
       const sceneDuration = duration / images.length;
+      const listFile = path.join(workDir, "scenes.txt");
 
       let concatList = "";
 
       for (const image of images) {
-        const imagePath = image.path.replace(/'/g, "'\\''");
-
-        concatList += `file '${imagePath}'\n`;
+        concatList += `file '${image.path}'\n`;
         concatList += `duration ${sceneDuration}\n`;
       }
 
-      const lastImage = images[images.length - 1].path
-        .replace(/'/g, "'\\''");
-
-      concatList += `file '${lastImage}'\n`;
+      concatList += `file '${images[images.length - 1].path}'\n`;
 
       fs.writeFileSync(listFile, concatList);
 
@@ -216,6 +232,10 @@ app.post(
     } catch (error) {
       console.error("Render error:", error);
 
+      if (outputFile) {
+        fs.unlink(outputFile, () => {});
+      }
+
       res.status(500).json({
         error: "Falha na renderização.",
         details: error.message
@@ -236,6 +256,7 @@ app.post(
   }
 );
 
+// Download
 app.get("/download/:id", authenticate, (req, res) => {
   const id = req.params.id;
 
@@ -249,24 +270,28 @@ app.get("/download/:id", authenticate, (req, res) => {
 
   if (!fs.existsSync(file)) {
     return res.status(404).json({
-      error: "Vídeo não encontrado."
+      error: "Vídeo não encontrado ou expirado."
     });
   }
 
   res.download(file, "viraltoon-video.mp4");
 });
 
+// Error handling
 app.use((error, req, res, next) => {
   console.error(error);
 
   if (res.headersSent) return next(error);
 
-  res.status(error instanceof multer.MulterError ? 400 : 500)
-    .json({
-      error: error.message || "Erro interno do servidor."
-    });
+  res.status(
+    error instanceof multer.MulterError ? 400 : 500
+  ).json({
+    error: error.message || "Erro interno do servidor."
+  });
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`VIRALTOON AI FFmpeg running on port ${PORT}`);
+  console.log(
+    `VIRALTOON AI FFmpeg running on port ${PORT}`
+  );
 });
